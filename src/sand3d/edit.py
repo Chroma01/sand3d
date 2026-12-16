@@ -1,7 +1,7 @@
 """Edits: verbs that change a solid in place and return it.
 
-Booleans are Blender's EXACT solver, one evaluation for any number of tools, run
-on temporary copies in the target's own mesh space — the result never depends on
+Booleans start with Blender's EXACT solver and may retry with MANIFOLD on open results.
+They run on temporary copies in the target's own mesh space — the result never depends on
 the depsgraph's state, the active object or the selection. Tools are consumed.
 
 Names after a boolean: the edges where the operands meet are `cut`, plus the
@@ -65,8 +65,58 @@ def _tool_mesh(tool, rel, strip):
     return me
 
 
-def _evaluate(base_mesh, tool_meshes, operation, self_intersect=False):
-    """Run one EXACT boolean on temporary objects; the evaluated mesh."""
+def _edge_names(me):
+    """An operand's edges as pairs of points, and its edge names: {attribute: which edges}."""
+    co = np.empty(3 * len(me.vertices))
+    me.vertices.foreach_get("co", co)
+    ends = np.empty(2 * len(me.edges), np.int32)
+    me.edges.foreach_get("vertices", ends)
+    names = {}
+    for att in me.attributes:
+        if att.domain == "EDGE" and att.data_type == "BOOLEAN" and att.name.startswith(_core.EDGE_TAG):
+            held = np.zeros(len(me.edges), bool)
+            att.data.foreach_get("value", held)
+            if held.any():
+                names[att.name] = held
+    return co.reshape(-1, 3)[ends.reshape(-1, 2)], names
+
+
+def _names_back(bm, sources, layer):
+    """Give the edges of a MANIFOLD result the names of the operand edges they lie on.
+
+    MANIFOLD can drop edge attributes. Match each surviving edge against named
+    segments of the operands that supplied its incident faces. `sources`: {operand: what
+    `_edge_names` gave}, read before the solver used the meshes up."""
+    reach = _core.mm(WELD) * 10
+    pieces = {}
+    for e in bm.edges:
+        for owner in {f[layer] for f in e.link_faces}:
+            pieces.setdefault(owner, []).append(e)
+    for owner in sorted(pieces):
+        segments, names = sources.get(owner, (None, {}))
+        if not names:
+            continue
+        named = np.flatnonzero(np.logical_or.reduce(list(names.values())))
+        a, d = segments[named, 0], segments[named, 1] - segments[named, 0]
+        length = np.maximum((d * d).sum(1), 1e-30)
+        layers = {key: bm.edges.layers.bool.get(key) or bm.edges.layers.bool.new(key) for key in sorted(names)}
+        edges = pieces[owner]
+        step = max(1, 2_000_000 // len(named))          # result edges a pass: the memory stays bounded
+        for start in range(0, len(edges), step):
+            part = edges[start:start + step]
+            ends = np.array([[v.co[:] for v in e.verts] for e in part])            # (n, 2, 3)
+            away = ends[:, :, None, :] - a[None, None]                             # (n, 2, m, 3)
+            along = np.clip((away * d[None, None]).sum(-1) / length, 0, 1)
+            gap = np.linalg.norm(away - along[..., None] * d[None, None], axis=-1).max(1)   # (n, m): its far end
+            covered = gap <= reach
+            for key, lay in layers.items():
+                for e, has_name in zip(part, covered[:, names[key][named]].any(axis=1)):
+                    if has_name:
+                        e[lay] = True
+
+
+def _evaluate(base_mesh, tool_meshes, operation, self_intersect=False, solver="EXACT"):
+    """Run one boolean on temporary objects; the evaluated mesh."""
     coll = bpy.data.collections.new("_s3d_tools")
     base = bpy.data.objects.new("_s3d_base", base_mesh)
     tools = []
@@ -75,8 +125,9 @@ def _evaluate(base_mesh, tool_meshes, operation, self_intersect=False):
         coll.objects.link(t)
         tools.append(t)
     mod = base.modifiers.new("boolean", "BOOLEAN")
-    mod.operation, mod.solver = operation, "EXACT"
-    mod.use_self = self_intersect
+    mod.operation, mod.solver = operation, solver
+    if solver == "EXACT":
+        mod.use_self = self_intersect
     if len(tools) == 1:
         mod.operand_type, mod.object = "OBJECT", tools[0]
     else:
@@ -88,9 +139,9 @@ def _evaluate(base_mesh, tool_meshes, operation, self_intersect=False):
     return result
 
 
-def _solve(base_mesh, tool_meshes, operation, self_intersect):
-    """The EXACT result as a bmesh, in a fixed order, its cracks welded."""
-    result = _evaluate(base_mesh, tool_meshes, operation, self_intersect)
+def _solve(base_mesh, tool_meshes, operation, self_intersect, solver="EXACT"):
+    """The boolean result as a bmesh, in a fixed order, its cracks welded."""
+    result = _evaluate(base_mesh, tool_meshes, operation, self_intersect, solver=solver)
     bm = bmesh.new()
     bm.from_mesh(result)
     bpy.data.meshes.remove(result)
@@ -100,6 +151,19 @@ def _solve(base_mesh, tool_meshes, operation, self_intersect):
     _drop_duplicates(bm)
     _drop_tessellation_duplicates(bm)
     return bm
+
+
+def _all_closed(parts):
+    """Whether every mesh object in `parts` is a non-empty closed solid."""
+    for part in parts:
+        bm = bmesh.new()
+        bm.from_mesh(part.data)
+        try:
+            if not bm.faces or _open_edges(bm):
+                return False
+        finally:
+            bm.free()
+    return True
 
 
 def _drop_duplicates(bm):
@@ -222,22 +286,27 @@ class _Operands:
                 kept.setdefault(shape.key, []).append((k, shape))
                 self.tools.append(me)
 
-    def check(self, bm, verb, name):
-        """Raise if `bm` reaches outside the box: a boolean must not hand back something
-        else than the part, as the drill instead of the plate. A result left open by
-        a sliver the solver could not close is the part, nearly whole: it is returned."""
-        move = "clear of the part or into it" if self.operation == "DIFFERENCE" else "into the part"
-        hint = (f"a tool grazes the part (tangent to a face, or flush along a line), or a solid crosses itself — move "
-                f"the tool {move}, and fuse overlapping solids with s3d.join first")
+    def _beyond(self, bm):
         lo, hi = self.box
         pad = _core.mm(1e-3) + 1e-6 * max(hi[k] - lo[k] for k in range(3))
         got = [(min(v.co[k] for v in bm.verts), max(v.co[k] for v in bm.verts)) for k in range(3)] if bm.verts else []
         for axis, (low, high) in enumerate(got):
             for value in (low, high):
                 if not lo[axis] - pad <= value <= hi[axis] + pad:
-                    where = f"{'xyz'[axis]} = {value:.6g}, beyond {lo[axis]:.6g} .. {hi[axis]:.6g}"
-                    raise ValueError(f"{verb}: the result on {name!r} reaches outside the target and its tools "
-                                     f"({where}): {hint}")
+                    return f"{'xyz'[axis]} = {value:.6g}, beyond {lo[axis]:.6g} .. {hi[axis]:.6g}"
+        return None
+
+    def check(self, bm, verb, name):
+        """Raise if `bm` reaches outside the box: a boolean must not hand back something
+        else than the part, as the drill instead of the plate. A result left open by
+        a sliver the solver could not close is the part, nearly whole: it is returned."""
+        where = self._beyond(bm)
+        if where is not None:
+            move = "clear of the part or into it" if self.operation == "DIFFERENCE" else "into the part"
+            hint = (f"a tool grazes the part (tangent to a face, or flush along a line), or a solid crosses itself — move "
+                    f"the tool {move}, and fuse overlapping solids with s3d.join first")
+            raise ValueError(f"{verb}: the result on {name!r} reaches outside the target and its tools "
+                             f"({where}): {hint}")
 
 
 class _Shape:
@@ -441,6 +510,23 @@ def _boolean(ob, tools, operation, strip, self_intersect=False, verb="boolean", 
         for tool in consumed:
             delete(tool)
         raise
+    if (not self_intersect and bm.faces and _open_edges(bm)
+            and not any(o.get(MERGED) for o in (ob, *tools)) and _all_closed((ob, *tools))):
+        # EXACT can leave open or loose edges on coplanar contacts of closed solids;
+        # Blender's MANIFOLD solver (4.5+) preserves closure on manifold inputs.
+        retry = _Operands(ob, tools, operation, strip)
+        sources = {0: _edge_names(retry.base)}
+        for mesh in retry.tools:
+            sources[mesh.attributes[OPERAND].data[0].value] = _edge_names(mesh)
+        alt = _solve(retry.base, retry.tools, operation, self_intersect, solver="MANIFOLD")
+        layer = alt.faces.layers.int.get(OPERAND)
+        if (alt.faces and not _open_edges(alt) and all(e.is_contiguous for e in alt.edges)
+                and layer is not None and retry._beyond(alt) is None):
+            _names_back(alt, sources, layer)
+            bm.free()
+            operands, bm = retry, alt
+        else:
+            alt.free()
     tool_names = [{_core.given_name(tool)} for tool in tools]
     for k, first in operands.same.items():          # a tool left out names its twin's edges
         tool_names[first - 1].add(_core.given_name(tools[k - 1]))
